@@ -38,152 +38,6 @@ Three characteristics of Generative AI workloads change the way we design an API
 
 For the AIP-C01 exam, start by identifying what the caller needs to receive and when. A support agent wants to start reading immediately. A reporting system may need a complete, validated JSON document. Both can use the same model and require different API designs.
 
-## Request Validation at the Edge: Protecting Lambda and Amazon Bedrock
-
-Consider a client that sends an empty message, requests 100,000 output tokens, or supplies a model identifier that the tenant cannot use. Which checks belong in Amazon API Gateway?
-
-![API Gateway rejects an invalid payload with HTTP 400 before invoking Lambda or Amazon Bedrock.](images/validation.png)
-
-### 1. Reject Malformed Requests with a Request Validator
-
-For an API Gateway REST API, associate a request model with the expected content type and enable body validation on the method. A JSON schema can require a nonempty message and restrict an application-defined output limit to an integer within an allowed range. A request that fails validation receives **HTTP 400** before the integration runs.
-
-Make sure the model matches the content type. Test an unsupported content type explicitly. A schema that never matches the incoming payload will leave a gap in validation.
-
-### 2. Separate Transformation from Authorization
-
-A legacy CRM sends a field named customerQuestion. In a non-proxy integration, a **Velocity Template Language (VTL)** mapping template can rename the field to message. In a Lambda proxy integration, the function can normalize the incoming event and construct the Bedrock request.
-
-Derive the tenant from an authenticated identity and check the caller’s permissions before retrieving conversation history. A valid JSON document can still request another customer’s data. An API key identifies a usage plan consumer and should never serve as the sole proof of identity.
-
-## End-to-End Response Streaming with Amazon Bedrock
-
-Return to the 18-second delay. The Lambda function already uses **ConverseStream**, but it appends each text delta to a string and returns the string after the loop ends. The application has effectively converted a streaming invocation into a buffered response.
-
-![Buffered responses delay the first visible token. Streaming displays text as Bedrock generates it.](images/streaming.png)
-
-### 1. Choose the Bedrock Runtime Operation
-
-Use **ConverseStream** for a common conversation interface across supported models. Use **InvokeModelWithResponseStream** when you need a model-native request and response format. Verify streaming support for the selected model and grant the execution role the required bedrock\:InvokeModelWithResponseStream permission.
-
-A ConverseStream response contains several event types. Forward text from contentBlockDelta events, inspect the stop reason in messageStop, and capture usage from the metadata event. A successful connection alone does not prove that generation completed.
-
-### 2. Preserve Streaming Across Every Hop
-
-Configure a supported API Gateway REST API proxy integration with response transfer mode **STREAM**. For a Lambda integration, use the streaming invocation path and a response-streaming handler. The handler should emit chunks as they arrive. Verify that any reverse proxy and the client also consume the response incrementally.
-
-For a browser sending a POST request with a JSON body, the client can use fetch and read the response stream. With SSE framing, the server can send named events such as delta, complete, and error. Keep a partial frame in a buffer until its delimiter arrives. A network chunk can contain half an event or several events.
-
-### 3. SSE vs. WebSocket APIs
-
-**SSE:** The agent submits one question and reads a progressively generated answer over HTTP. This is a good fit for one-way delivery. The browser’s native EventSource interface uses GET, so a POST-based chat client needs a compatible stream reader or a separate subscription endpoint.
-
-**WebSockets:** The agent can interrupt generation, send control messages, and receive updates from multiple jobs over one persistent connection. With API Gateway WebSocket APIs, store the connection ID against the authorized session and send updates through the management API. Remove stale connections when delivery fails.
-
-**Exam Tip:** Seeing text appear character by character tells you that delivery is incremental. Look for a requirement for two-way communication over the same connection before choosing WebSockets.
-
-## Token Limit Management: Requests per Second vs. Tokens per Tenant
-
-Two customers each submit ten requests per minute. Customer A uses 500 tokens per request. Customer B submits a long case history and uses 12,000 tokens per request. Both generate the same request rate, but Customer B consumes **24 times as many tokens**.
-
-![User requests pass through an API Gateway usage plan before a real-time token counter is checked.](images/quotas.png)
-
-### 1. Traffic Management with API Gateway Usage Plans
-
-Configure rate and burst targets to absorb spikes and use per-key quotas for consumption plans. These controls operate on requests and are applied on a best-effort basis. They cannot enforce a strict token allowance. Also distinguish the application’s tenant allowance from Bedrock service quotas and the selected model’s context window.
-
-### 2. Real-Time Token Reservations with DynamoDB
-
-Assume a tenant has 10,000 tokens remaining. Two requests arrive simultaneously. Each needs 3,000 input tokens and can generate up to 3,000 output tokens. If both functions read the balance before either writes it, both may proceed and commit 12,000 tokens against a 10,000-token allowance.
-
-Use a reservation workflow for an application budget that counts input and output tokens equally.
-
-1. **Count the input.** Assemble the complete model request, including history, system instructions, and retrieved passages. Use the Bedrock CountTokens operation where supported.
-2. **Reserve capacity.** Add the maximum permitted output to the input count. Use a DynamoDB conditional update that subtracts 6,000 only if the remaining balance is at least 6,000. Record a unique reservation ID in the same transaction to handle duplicate submissions.
-3. **Invoke the model.** The first request leaves 4,000 available. The second request must wait, reduce its output allowance if the contract permits, or receive a quota response.
-4. **Reconcile actual usage.** If the first request generated 900 output tokens, actual consumption was 3,900. Release the unused 2,100 exactly once. The new balance is **6,100 tokens**.
-
-If the stream breaks before usage metadata arrives, mark the reservation for reconciliation. Automatically refunding the full amount could allow the tenant to consume capacity that the model already used. For a monetary budget, price input and output separately using the applicable model rates.
-
-## Resilience: Exponential Backoff, Jitter, and Partial Responses
-
-At 9:00 AM, hundreds of agents open their work queues. Each browser requests a summary. Amazon Bedrock starts throttling invocations, and every client retries exactly one second later. The retry policy has recreated the original traffic spike.
-
-![Synchronized retries cause traffic spikes. Exponential backoff with jitter spreads retries over time](images/jitter.png)
-
-### 1. Before the First Response Chunk
-
-For transient failures such as throttling (HTTP 429) and selected server errors (HTTP 500 or 503), use a bounded retry policy. With **exponential backoff and full jitter**, each caller selects a random delay between zero and a growing upper bound. For example, successive retry windows might be 0–200 ms, 0–400 ms, and 0–800 ms.
-
-Start with the AWS SDK’s standard retry mode and set an attempt limit that fits the caller’s deadline. If the SDK makes three attempts and an outer workflow also makes three attempts, a single user action can produce up to nine calls. Assign responsibility for retries deliberately. A malformed request or an authorization failure requires a correction before another attempt.
-
-### 2. After the First Response Chunk
-
-Suppose the agent has already read “Your refund is eligible” when the stream fails. A second invocation may begin with different wording or reach a different conclusion. Appending that response to the first fragment can produce a misleading answer.
-
-Once the server has sent HTTP headers, it cannot replace the original status with a new HTTP error. If the channel remains available, send a terminal error event with a request ID. The client should mark the answer as incomplete when the connection closes without a completion event. A fresh attempt gets a new response ID and replaces the incomplete text.
-
-**Exam Tip:** Protect any downstream action, such as issuing a refund, with an idempotency key. Keep business actions separate from displaying generated text.
-
-## Timeout Management: When Should You Decouple the Request?
-
-![An API Gateway timeout at 29 seconds can precede the Lambda timeout of 15 minutes.](images/timeout.png)
-
-A developer increases the Lambda timeout to 15 minutes, but the client still receives a gateway timeout after 29 seconds. The function later finishes successfully. Which timeout did the developer actually change?
-
-The client, intermediate proxies, API Gateway integration, Lambda function, and SDK all have independent deadlines. A common buffered REST API configuration uses a 29-second integration timeout. Regional and private REST APIs can support higher integration timeout quotas. Supported streaming REST API integrations can stream for up to 15 minutes, subject to idle timeouts and other limits along the path.
-
-Streaming helps when the client can use incremental output. If a supervisor requests a consolidated report across 2,000 cases and needs the final document tomorrow, keeping an HTTP connection open adds little value.
-
-### Asynchronous Processing with Amazon SQS and AWS Lambda
-
-1. The client submits a report request with an idempotency key. The API records a job ID and queues the work in Amazon SQS before returning **HTTP 202 Accepted** with a status URL.
-2. A worker processes the job and writes the report to a private Amazon S3 location. For large inputs, pass a reference to the object through the queue.
-3. The worker updates the job record in DynamoDB. The client polls the authorized status endpoint, or a completion event triggers a notification through Amazon EventBridge and Amazon SNS.
-4. Configure the visibility timeout for the processing window, make duplicate deliveries safe, and route repeatedly failing messages to a dead-letter queue.
-
-For a multi-stage job that may exceed a single Lambda invocation, use AWS Step Functions to coordinate bounded units of work. A client reconnecting after a network failure can retrieve the existing job by ID.
-
-## Response Caching: When Is It Safe to Reuse an Answer?
-
-![API Gateway caches exact matches. An ElastiCache semantic cache can match related questions.](images/cache.png)
-
-**Exact-match caching:** A public help page repeatedly requests the same approved return policy by country, language, and policy version. A buffered REST API method can use API Gateway stage caching with those parameters in the cache key and a suitable time to live (TTL). API Gateway endpoint caching is unavailable for streamed responses.
-
-**Semantic caching:** “How do I return a laptop?” and “What is the procedure for sending my notebook back?” may have the same answer. The application can generate an embedding and perform a vector similarity search in a compatible Amazon ElastiCache for Valkey deployment. Restrict candidates to the authorized tenant, product, language, and knowledge version before accepting a match. Calibrate the similarity threshold with real examples.
-
-**Where this breaks:** “Can I return my laptop?” and “Can I return my engraved laptop?” can be very close in vector space. One word may change the policy. For eligibility decisions, retrieve current order details and evaluate the applicable rules. Cache the public policy separately from the personalized decision.
-
-## Observability: Measuring the First Token and the Last Token
-
-![An alarm threshold signals that consumption is approaching a quota.](images/monitoring.png)
-
-Amazon Bedrock publishes runtime metrics to Amazon CloudWatch. Start with **InputTokenCount**, **OutputTokenCount**, **InvocationLatency**, **TimeToFirstToken** for streaming operations, and **InvocationThrottles**. Add application measurements for the first text rendered in the browser and the final completion event.
-
-Revisit our opening example. The following timestamps are relative to the same user action.
-
-| Observation                          | Elapsed time | Interpretation                                   |
-| ------------------------------------ | ------------ | ------------------------------------------------ |
-| Lambda receives the first text delta | 0.8 s        | Model output is available                        |
-| Lambda writes the first chunk        | 0.9 s        | The handler forwards it promptly                 |
-| Browser renders the first text       | 18.0 s       | Inspect buffering between the handler and the UI |
-| Browser renders the final text       | 18.1 s       | Almost the entire answer arrived together        |
-
-If Lambda instead writes its first chunk at 18 seconds, inspect the handler first. The same user symptom points to two different fixes depending on the timestamp you collect.
-
-Log the request ID, model ID, pseudonymous tenant identifier, token counts, retry count, and stop reason. Use CloudWatch Logs Insights to correlate slow requests without routinely logging raw prompts. Configure alarms for sustained throttling and rising p95 time to first token. Use tagged application inference profiles for cost attribution and the DynamoDB reservation record for admission decisions.
-
-## End-to-End Architecture: A Resilient GenAI API on AWS
-
-![Client, API Gateway validation, Lambda retry controls, and Bedrock ConverseStream.](images/request-flow.png)
-
-Follow a single request from the agent’s browser to the model and back.
-
-* **Amazon API Gateway** authenticates the caller through an authorizer, validates the payload, and applies request throttling.
-* **AWS Lambda** loads authorized context, checks whether an approved cached answer can be reused, and reserves tokens in DynamoDB on a cache miss. The token gate in the diagram represents the admission policy at the API boundary. Lambda performs the conditional write.
-* **Amazon Bedrock** generates the answer. Lambda forwards text deltas, handles interruptions, and reconciles the reservation using final usage metadata.
-* **The client** displays partial output, recognizes completion, and offers a fresh attempt if the answer is interrupted. Background reports follow the separate SQS workflow.
-
 ## Hands-On: Measuring Buffered and Streaming Responses with Amazon Bedrock
 
 What if the agent could start reading **431 milliseconds before the last byte arrived**, even when the complete answer took slightly longer? That happened in our test. Let’s reproduce the experiment and see where the time went.
@@ -192,7 +46,7 @@ What if the agent could start reading **431 milliseconds before the last byte ar
 
 ### 1. Define the Experiment and Check Model Access
 
-Follow the architecture above from left to right. In this lab, AWS CloudShell plays the client. Two IAM-authorized GET methods on one Regional REST API invoke the same Node.js Lambda function. Both paths send a fixed, synthetic support prompt to Amazon Nova Micro with the same inference settings.
+To investigate the delay in the support console, use AWS CloudShell as the client. Two IAM-authorized GET methods on one Regional REST API invoke the same Node.js Lambda function. Both paths send a fixed, synthetic support prompt to Amazon Nova Micro with the same inference settings.
 
 * **GET /buffered** calls Converse and returns the complete answer in a Lambda proxy response.
 * **GET /stream** calls ConverseStream and writes each text delta to a plain-text HTTP response. We use raw text so the first body byte belongs to the answer, without an SSE event header.
@@ -500,6 +354,154 @@ aws cloudformation wait stack-delete-complete --stack-name "$STACK" && echo STAC
 Confirm **STACK\_REMOVED** and verify that the stack is absent from the active stacks list. Remove the two uploaded lab files from CloudShell if you no longer need them. If deletion fails, check CloudFormation Events for the resource that remains.
 
 **AIP-C01 Exam Takeaway:** When a scenario asks for faster feedback, measure the first usable output at the client. When it asks for faster completion, measure the full response. Those requirements can point to different solutions.
+
+The lab used a fixed prompt. Once agents can submit their own messages, the first decision is which requests should reach the model.
+
+## Request Validation at the Edge: Protecting Lambda and Amazon Bedrock
+
+Consider a client that sends an empty message, requests 100,000 output tokens, or supplies a model identifier that the tenant cannot use. Which checks belong in Amazon API Gateway?
+
+![API Gateway rejects an invalid payload with HTTP 400 before invoking Lambda or Amazon Bedrock.](images/validation.png)
+
+### 1. Reject Malformed Requests with a Request Validator
+
+For an API Gateway REST API, associate a request model with the expected content type and enable body validation on the method. A JSON schema can require a nonempty message and restrict an application-defined output limit to an integer within an allowed range. A request that fails validation receives **HTTP 400** before the integration runs.
+
+Make sure the model matches the content type. Test an unsupported content type explicitly. A schema that never matches the incoming payload will leave a gap in validation.
+
+### 2. Separate Transformation from Authorization
+
+A legacy CRM sends a field named customerQuestion. In a non-proxy integration, a **Velocity Template Language (VTL)** mapping template can rename the field to message. In a Lambda proxy integration, the function can normalize the incoming event and construct the Bedrock request.
+
+Derive the tenant from an authenticated identity and check the caller’s permissions before retrieving conversation history. A valid JSON document can still request another customer’s data. An API key identifies a usage plan consumer and should never serve as the sole proof of identity.
+
+## End-to-End Response Streaming with Amazon Bedrock
+
+Return to the 18-second delay. The Lambda function already uses **ConverseStream**, but it appends each text delta to a string and returns the string after the loop ends. The application has effectively converted a streaming invocation into a buffered response.
+
+![Buffered responses delay the first visible token. Streaming displays text as Bedrock generates it.](images/streaming.png)
+
+### 1. Choose the Bedrock Runtime Operation
+
+Use **ConverseStream** for a common conversation interface across supported models. Use **InvokeModelWithResponseStream** when you need a model-native request and response format. Verify streaming support for the selected model and grant the execution role the required bedrock\:InvokeModelWithResponseStream permission.
+
+A ConverseStream response contains several event types. Forward text from contentBlockDelta events, inspect the stop reason in messageStop, and capture usage from the metadata event. A successful connection alone does not prove that generation completed.
+
+### 2. Preserve Streaming Across Every Hop
+
+Configure a supported API Gateway REST API proxy integration with response transfer mode **STREAM**. For a Lambda integration, use the streaming invocation path and a response-streaming handler. The handler should emit chunks as they arrive. Verify that any reverse proxy and the client also consume the response incrementally.
+
+For a browser sending a POST request with a JSON body, the client can use fetch and read the response stream. With SSE framing, the server can send named events such as delta, complete, and error. Keep a partial frame in a buffer until its delimiter arrives. A network chunk can contain half an event or several events.
+
+### 3. SSE vs. WebSocket APIs
+
+**SSE:** The agent submits one question and reads a progressively generated answer over HTTP. This is a good fit for one-way delivery. The browser’s native EventSource interface uses GET, so a POST-based chat client needs a compatible stream reader or a separate subscription endpoint.
+
+**WebSockets:** The agent can interrupt generation, send control messages, and receive updates from multiple jobs over one persistent connection. With API Gateway WebSocket APIs, store the connection ID against the authorized session and send updates through the management API. Remove stale connections when delivery fails.
+
+**Exam Tip:** Seeing text appear character by character tells you that delivery is incremental. Look for a requirement for two-way communication over the same connection before choosing WebSockets.
+
+## Token Limit Management: Requests per Second vs. Tokens per Tenant
+
+Two customers each submit ten requests per minute. Customer A uses 500 tokens per request. Customer B submits a long case history and uses 12,000 tokens per request. Both generate the same request rate, but Customer B consumes **24 times as many tokens**.
+
+![User requests pass through an API Gateway usage plan before a real-time token counter is checked.](images/quotas.png)
+
+### 1. Traffic Management with API Gateway Usage Plans
+
+Configure rate and burst targets to absorb spikes and use per-key quotas for consumption plans. These controls operate on requests and are applied on a best-effort basis. They cannot enforce a strict token allowance. Also distinguish the application’s tenant allowance from Bedrock service quotas and the selected model’s context window.
+
+### 2. Real-Time Token Reservations with DynamoDB
+
+Assume a tenant has 10,000 tokens remaining. Two requests arrive simultaneously. Each needs 3,000 input tokens and can generate up to 3,000 output tokens. If both functions read the balance before either writes it, both may proceed and commit 12,000 tokens against a 10,000-token allowance.
+
+Use a reservation workflow for an application budget that counts input and output tokens equally.
+
+1. **Count the input.** Assemble the complete model request, including history, system instructions, and retrieved passages. Use the Bedrock CountTokens operation where supported.
+2. **Reserve capacity.** Add the maximum permitted output to the input count. Use a DynamoDB conditional update that subtracts 6,000 only if the remaining balance is at least 6,000. Record a unique reservation ID in the same transaction to handle duplicate submissions.
+3. **Invoke the model.** The first request leaves 4,000 available. The second request must wait, reduce its output allowance if the contract permits, or receive a quota response.
+4. **Reconcile actual usage.** If the first request generated 900 output tokens, actual consumption was 3,900. Release the unused 2,100 exactly once. The new balance is **6,100 tokens**.
+
+If the stream breaks before usage metadata arrives, mark the reservation for reconciliation. Automatically refunding the full amount could allow the tenant to consume capacity that the model already used. For a monetary budget, price input and output separately using the applicable model rates.
+
+## Resilience: Exponential Backoff, Jitter, and Partial Responses
+
+At 9:00 AM, hundreds of agents open their work queues. Each browser requests a summary. Amazon Bedrock starts throttling invocations, and every client retries exactly one second later. The retry policy has recreated the original traffic spike.
+
+![Synchronized retries cause traffic spikes. Exponential backoff with jitter spreads retries over time](images/jitter.png)
+
+### 1. Before the First Response Chunk
+
+For transient failures such as throttling (HTTP 429) and selected server errors (HTTP 500 or 503), use a bounded retry policy. With **exponential backoff and full jitter**, each caller selects a random delay between zero and a growing upper bound. For example, successive retry windows might be 0–200 ms, 0–400 ms, and 0–800 ms.
+
+Start with the AWS SDK’s standard retry mode and set an attempt limit that fits the caller’s deadline. If the SDK makes three attempts and an outer workflow also makes three attempts, a single user action can produce up to nine calls. Assign responsibility for retries deliberately. A malformed request or an authorization failure requires a correction before another attempt.
+
+### 2. After the First Response Chunk
+
+Suppose the agent has already read “Your refund is eligible” when the stream fails. A second invocation may begin with different wording or reach a different conclusion. Appending that response to the first fragment can produce a misleading answer.
+
+Once the server has sent HTTP headers, it cannot replace the original status with a new HTTP error. If the channel remains available, send a terminal error event with a request ID. The client should mark the answer as incomplete when the connection closes without a completion event. A fresh attempt gets a new response ID and replaces the incomplete text.
+
+**Exam Tip:** Protect any downstream action, such as issuing a refund, with an idempotency key. Keep business actions separate from displaying generated text.
+
+## Timeout Management: When Should You Decouple the Request?
+
+![An API Gateway timeout at 29 seconds can precede the Lambda timeout of 15 minutes.](images/timeout.png)
+
+A developer increases the Lambda timeout to 15 minutes, but the client still receives a gateway timeout after 29 seconds. The function later finishes successfully. Which timeout did the developer actually change?
+
+The client, intermediate proxies, API Gateway integration, Lambda function, and SDK all have independent deadlines. A common buffered REST API configuration uses a 29-second integration timeout. Regional and private REST APIs can support higher integration timeout quotas. Supported streaming REST API integrations can stream for up to 15 minutes, subject to idle timeouts and other limits along the path.
+
+Streaming helps when the client can use incremental output. If a supervisor requests a consolidated report across 2,000 cases and needs the final document tomorrow, keeping an HTTP connection open adds little value.
+
+### Asynchronous Processing with Amazon SQS and AWS Lambda
+
+1. The client submits a report request with an idempotency key. The API records a job ID and queues the work in Amazon SQS before returning **HTTP 202 Accepted** with a status URL.
+2. A worker processes the job and writes the report to a private Amazon S3 location. For large inputs, pass a reference to the object through the queue.
+3. The worker updates the job record in DynamoDB. The client polls the authorized status endpoint, or a completion event triggers a notification through Amazon EventBridge and Amazon SNS.
+4. Configure the visibility timeout for the processing window, make duplicate deliveries safe, and route repeatedly failing messages to a dead-letter queue.
+
+For a multi-stage job that may exceed a single Lambda invocation, use AWS Step Functions to coordinate bounded units of work. A client reconnecting after a network failure can retrieve the existing job by ID.
+
+## Response Caching: When Is It Safe to Reuse an Answer?
+
+![API Gateway caches exact matches. An ElastiCache semantic cache can match related questions.](images/cache.png)
+
+**Exact-match caching:** A public help page repeatedly requests the same approved return policy by country, language, and policy version. A buffered REST API method can use API Gateway stage caching with those parameters in the cache key and a suitable time to live (TTL). API Gateway endpoint caching is unavailable for streamed responses.
+
+**Semantic caching:** “How do I return a laptop?” and “What is the procedure for sending my notebook back?” may have the same answer. The application can generate an embedding and perform a vector similarity search in a compatible Amazon ElastiCache for Valkey deployment. Restrict candidates to the authorized tenant, product, language, and knowledge version before accepting a match. Calibrate the similarity threshold with real examples.
+
+**Where this breaks:** “Can I return my laptop?” and “Can I return my engraved laptop?” can be very close in vector space. One word may change the policy. For eligibility decisions, retrieve current order details and evaluate the applicable rules. Cache the public policy separately from the personalized decision.
+
+## Observability: Measuring the First Token and the Last Token
+
+![An alarm threshold signals that consumption is approaching a quota.](images/monitoring.png)
+
+Amazon Bedrock publishes runtime metrics to Amazon CloudWatch. Start with **InputTokenCount**, **OutputTokenCount**, **InvocationLatency**, **TimeToFirstToken** for streaming operations, and **InvocationThrottles**. Add application measurements for the first text rendered in the browser and the final completion event.
+
+Revisit our opening example. The following timestamps are relative to the same user action.
+
+| Observation                          | Elapsed time | Interpretation                                   |
+| ------------------------------------ | ------------ | ------------------------------------------------ |
+| Lambda receives the first text delta | 0.8 s        | Model output is available                        |
+| Lambda writes the first chunk        | 0.9 s        | The handler forwards it promptly                 |
+| Browser renders the first text       | 18.0 s       | Inspect buffering between the handler and the UI |
+| Browser renders the final text       | 18.1 s       | Almost the entire answer arrived together        |
+
+If Lambda instead writes its first chunk at 18 seconds, inspect the handler first. The same user symptom points to two different fixes depending on the timestamp you collect.
+
+Log the request ID, model ID, pseudonymous tenant identifier, token counts, retry count, and stop reason. Use CloudWatch Logs Insights to correlate slow requests without routinely logging raw prompts. Configure alarms for sustained throttling and rising p95 time to first token. Use tagged application inference profiles for cost attribution and the DynamoDB reservation record for admission decisions.
+
+## End-to-End Architecture: A Resilient GenAI API on AWS
+
+![Client, API Gateway validation, Lambda retry controls, and Bedrock ConverseStream.](images/request-flow.png)
+
+Follow a single request from the agent’s browser to the model and back.
+
+* **Amazon API Gateway** authenticates the caller through an authorizer, validates the payload, and applies request throttling.
+* **AWS Lambda** loads authorized context, checks whether an approved cached answer can be reused, and reserves tokens in DynamoDB on a cache miss. The token gate in the diagram represents the admission policy at the API boundary. Lambda performs the conditional write.
+* **Amazon Bedrock** generates the answer. Lambda forwards text deltas, handles interruptions, and reconciles the reservation using final usage metadata.
+* **The client** displays partial output, recognizes completion, and offers a fresh attempt if the answer is interrupted. Background reports follow the separate SQS workflow.
 
 ## Comparison Matrix: Choosing an FM API Integration Pattern
 
