@@ -1,0 +1,144 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Compare buffered and streamed Amazon Bedrock text in us-east-1
+Resources:
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}'
+      RetentionInDays: 1
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LabOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream']
+                Resource: arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !GetAtt Logs.Arn
+  Handler:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Role: !GetAtt Role.Arn
+      Runtime: nodejs22.x
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 25
+      Code:
+        ZipFile: |
+          const {BedrockRuntimeClient, ConverseCommand, ConverseStreamCommand} =
+            require('@aws-sdk/client-bedrock-runtime');
+          const client = new BedrockRuntimeClient({maxAttempts: 1});
+          const input = {
+            modelId: 'amazon.nova-micro-v1:0',
+            messages: [{role: 'user', content: [{text:
+              'Write a 120-word guide for a support agent troubleshooting slow chat responses.'}]}],
+            inferenceConfig: {temperature: 0, maxTokens: 256}
+          };
+          exports.handler = awslambda.streamifyResponse(async (event, raw) => {
+            const start = Date.now();
+            const mode = event.path.split('/').pop();
+            let firstMs, tokens, reason;
+            if (mode === 'buffered') {
+              const result = await client.send(new ConverseCommand(input));
+              const text = result.output.message.content.map(c => c.text || '').join('');
+              firstMs = Date.now() - start;
+              tokens = result.usage.outputTokens;
+              reason = result.stopReason;
+              raw.write(JSON.stringify({statusCode: 200,
+                headers: {'Content-Type': 'text/plain'}, body: text}));
+              raw.end();
+            } else {
+              const result = await client.send(new ConverseStreamCommand(input));
+              const out = awslambda.HttpResponseStream.from(raw, {
+                statusCode: 200, headers: {'Content-Type': 'text/plain'}
+              });
+              for await (const part of result.stream) {
+                const text = part.contentBlockDelta?.delta?.text;
+                if (text) {
+                  firstMs ??= Date.now() - start;
+                  out.write(text);
+                }
+                if (part.messageStop) reason = part.messageStop.stopReason;
+                if (part.metadata) tokens = part.metadata.usage.outputTokens;
+              }
+              if (!reason) throw Error('Incomplete stream');
+              out.end();
+            }
+            console.log(JSON.stringify({mode,firstMs,totalMs:Date.now()-start,tokens,reason}));
+          });
+  Api:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Ref AWS::StackName
+      EndpointConfiguration: {Types: [REGIONAL]}
+  Pathbuffered:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref Api
+      ParentId: !GetAtt Api.RootResourceId
+      PathPart: buffered
+  Getbuffered:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      ResourceId: !Ref Pathbuffered
+      HttpMethod: GET
+      AuthorizationType: AWS_IAM
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        ResponseTransferMode: BUFFERED
+        Uri: !Sub 'arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/${Handler.Arn}/invocations'
+  Permitbuffered:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      FunctionName: !Ref Handler
+      SourceArn: !Sub 'arn:aws:execute-api:us-east-1:${AWS::AccountId}:${Api}/lab/GET/buffered'
+  Pathstream:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref Api
+      ParentId: !GetAtt Api.RootResourceId
+      PathPart: stream
+  Getstream:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      ResourceId: !Ref Pathstream
+      HttpMethod: GET
+      AuthorizationType: AWS_IAM
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        ResponseTransferMode: STREAM
+        Uri: !Sub 'arn:aws:apigateway:us-east-1:lambda:path/2021-11-15/functions/${Handler.Arn}/response-streaming-invocations'
+  Permitstream:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      FunctionName: !Ref Handler
+      SourceArn: !Sub 'arn:aws:execute-api:us-east-1:${AWS::AccountId}:${Api}/lab/GET/stream'
+  Deployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [Getbuffered, Getstream]
+    Properties:
+      RestApiId: !Ref Api
+      StageName: lab
+Outputs:
+  BaseUrl:
+    Value: !Sub 'https://${Api}.execute-api.us-east-1.amazonaws.com/lab'
