@@ -8,16 +8,17 @@ How much sooner can a user start reading a streamed response? Deploy two endpoin
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    C[AWS CloudShell] -->|Signed GET| A[API Gateway REST API]
-    A -->|/buffered| L[AWS Lambda]
-    A -->|/stream| L
-    L -->|Converse or ConverseStream| B[Amazon Bedrock]
-    L -->|Timing and token counts| W[CloudWatch Logs]
-```
+![CloudShell calls two API Gateway routes backed by one Lambda function. Amazon Bedrock generates the response, and CloudWatch Logs records the function timings.](images/architecture.png)
 
-API Gateway checks the caller’s IAM signature and routes both requests to one Node.js function. Lambda sends a fixed support prompt to Nova Micro with the same settings on each call. Only the delivery path changes.
+[Open the editable SVG](images/architecture.svg)
+
+**Follow the numbers in the diagram.** Both requests follow **1 → 2 → 3 → 4**. Read the upper arrows for `/buffered` and the lower arrows for `/stream`. Step **5** shows where to check what Lambda measured during each request.
+
+1. **Sign the request in AWS CloudShell.** The Python client signs a GET request with temporary AWS credentials and passes it to curl. API Gateway checks the signature and the caller’s permission to invoke the route.
+2. **Select the delivery mode in API Gateway.** Both routes invoke the same Node.js function. The integration for `/buffered` waits for the complete response. The integration for `/stream` lets API Gateway forward text as it arrives.
+3. **Send the prompt to Amazon Bedrock.** Lambda asks Nova Micro to write the same support guide with the same inference settings. On the upper path, `Converse` returns the finished answer. On the lower path, `ConverseStream` delivers text fragments as the model generates them.
+4. **Follow the response back to CloudShell.** Lambda sends the answer through API Gateway to curl. Python records when it reads the first byte of the response body and when it finishes reading. The interval between those two measurements tells you how much time the reader has to start reading before the answer finishes.
+5. **Check the Lambda timings in CloudWatch Logs.** Lambda logs the mode, first text time, total handler time, output token count and stop reason. On the buffered path, `firstMs` measures when Lambda has the complete answer. On the streamed path, it measures when Lambda sees the first text fragment. Step 5 of the lab compares those values with the client measurements.
 
 | Route | Bedrock operation | What the client receives |
 | --- | --- | --- |
