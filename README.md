@@ -1,4 +1,4 @@
-# Bedrock First Token Lab
+# Hands-on | Measuring buffered and streaming response times with Amazon Bedrock and Amazon API Gateway
 
 How much sooner can a user start reading a streamed response? Deploy two endpoints, send the same prompt to Amazon Nova Micro, and measure when the first byte and the complete answer reach the client.
 
