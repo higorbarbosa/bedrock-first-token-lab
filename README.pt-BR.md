@@ -2,7 +2,19 @@
 
 [English · guia completo com capturas](README.md)
 
-Em um chat, o primeiro trecho pode aparecer bem antes da última palavra. Vamos comparar o primeiro byte e a duração total com o mesmo prompt nas duas rotas.
+## Conhecendo a API do First Token Lab
+
+Imagine um atendente esperando uma sugestão de resposta enquanto o cliente aguarda no chat. Para começar a ler, ele precisa esperar até que o modelo termine a última frase?
+
+O First Token Lab é uma API de teste com duas rotas. Uma entrega o texto inteiro de uma vez. A outra envia trechos à medida que ficam disponíveis. As duas levam a mesma pergunta ao Amazon Nova Micro.
+
+No CloudShell, você vai medir quando chega o primeiro byte do corpo da resposta e quando chega o último. Compare os dois tempos antes de decidir qual rota usaria no chat.
+
+## Arquitetura da solução
+
+![Fluxo das chamadas na AWS](images/architecture.png)
+
+As duas rotas do API Gateway chamam a mesma função Lambda. O que muda é a forma de entregar o texto gerado pelo Amazon Bedrock.
 
 ## Conhecendo a estrutura do projeto
 
@@ -10,7 +22,9 @@ Em um chat, o primeiro trecho pode aparecer bem antes da última palavra. Vamos 
 ├─ 📄 [lab.yaml](lab.yaml) — define as duas rotas<br>
 └─ 📄 [measure.py](measure.py) — mede chamadas assinadas
 
-☁️ Criação na AWS · aws cloudformation create-stack — O API Gateway expõe rotas com buffer e streaming para a mesma Lambda. Uma função IAM permite acessar o modelo e o CloudWatch Logs registra os tempos.
+☁️ **O que vamos criar na AWS?**
+
+A implantação começa com `aws cloudformation create-stack`. O API Gateway expõe rotas com buffer e streaming para a mesma Lambda. Uma função IAM permite acessar o modelo e o CloudWatch Logs registra os tempos.
 
 ## 1. Prepare o CloudShell
 

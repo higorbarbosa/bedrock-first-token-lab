@@ -2,7 +2,13 @@
 
 [Português do Brasil · guia rápido](README.pt-BR.md)
 
-How much sooner can a user start reading a streamed response? Deploy two endpoints, send the same prompt to Amazon Nova Micro, and measure when the first byte and the complete answer reach the client.
+## Meet the First Token Lab API
+
+Imagine a support agent waiting for a suggested reply while a customer waits in chat. Does the agent have to wait for the model to finish the last sentence before reading the first?
+
+The First Token Lab API has two routes. One delivers the full answer at once. The other sends pieces as they become available. Both send the same question to Amazon Nova Micro.
+
+From CloudShell, you’ll measure when the first byte of the response body arrives and when the last one does. Compare both times before choosing a route for the chat.
 
 **Time** 20–30 minutes including cleanup · **Region** us-east-1 · **Estimated cost** under US$0.01 for four small requests
 
@@ -39,7 +45,9 @@ CloudShell measures response delivery. CloudWatch Logs records when Lambda recei
 ├─ 📄 [`lab.yaml`](lab.yaml) — defines both routes<br>
 └─ 📄 [`measure.py`](measure.py) — times signed requests
 
-☁️ **What gets created** · `aws cloudformation create-stack` — API Gateway exposes buffered and streaming routes to one Lambda function. An IAM role grants model access and CloudWatch Logs records timings.
+☁️ **What will we create on AWS?**
+
+Deployment starts with `aws cloudformation create-stack`. API Gateway exposes buffered and streaming routes to one Lambda function. An IAM role grants model access and CloudWatch Logs records timings.
 
 In the AWS console, select **US East (N. Virginia)**. Open **Amazon Bedrock → Models**, search for **Nova Micro**, select the model, and check **In-Region**. Look for the model ID **amazon.nova-micro-v1:0**. Confirm your account can invoke this model in the Region before deploying.
 
